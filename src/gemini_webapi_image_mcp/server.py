@@ -18,13 +18,17 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.mcpserver import MCPServer, Context
+from mcp.types import ToolAnnotations
+
+if TYPE_CHECKING:
+    from curl_cffi.requests import Cookies
 
 # ---------------------------------------------------------------------------
 # Logging (stderr only — stdout reserved for MCP stdio transport)
@@ -89,14 +93,17 @@ def _stage(label: str, t0: float) -> float:
 # Cookie resolution: env vars → browser-cookie3 → error
 # ---------------------------------------------------------------------------
 
-def _resolve_cookies() -> tuple[str, str]:
+_GEMINI_COOKIE_DOMAINS = (".google.com", "gemini.google.com", ".gemini.google.com")
+
+
+def _resolve_cookies() -> tuple[str, str, Optional["Cookies"]]:
     """Resolve Gemini auth cookies with clear priority chain.
 
     1. Environment variables GEMINI_PSID / GEMINI_PSIDTS (explicit override).
-    2. Chrome browser cookies via browser-cookie3 (automatic).
+    2. Chrome browser cookies via browser-cookie3 (automatic, full jar).
     3. RuntimeError with actionable instructions.
 
-    Returns (psid, psidts). psidts may be empty.
+    Returns (psid, psidts, jar). jar is None for the env override.
     Cookie values are never logged.
     """
     # --- Priority 1: explicit env vars ---
@@ -104,26 +111,37 @@ def _resolve_cookies() -> tuple[str, str]:
     psidts = os.environ.get("GEMINI_PSIDTS", "")
     if psid:
         logger.info("Using Gemini cookies from environment variables")
-        return psid, psidts
+        return psid, psidts, None
 
     # --- Priority 2: Chrome browser cookies ---
     try:
         import browser_cookie3
+        from curl_cffi.requests import Cookies
 
         cookie_file = os.environ.get("CHROME_COOKIE_FILE") or None
-        cj = browser_cookie3.chrome(domain_name=".google.com", cookie_file=cookie_file)
+        cj = browser_cookie3.chrome(cookie_file=cookie_file)
+        jar = Cookies()
         for cookie in cj:
             # browser-cookie3 uses a substring filter, so country domains such as
             # .google.com.bd also match but cannot authenticate Gemini.
-            if cookie.domain != ".google.com":
+            # Send every cookie a request to Gemini would carry: Google rejects a
+            # jar pruned to PSID/PSIDTS with HTTP 400 on the first RPC.
+            if cookie.domain not in _GEMINI_COOKIE_DOMAINS or not cookie.value:
                 continue
-            if cookie.name == "__Secure-1PSID" and cookie.value:
+            jar.set(
+                cookie.name,
+                cookie.value,
+                domain=cookie.domain,
+                path=cookie.path,
+                secure=cookie.secure,
+            )
+            if cookie.domain == ".google.com" and cookie.name == "__Secure-1PSID":
                 psid = cookie.value
-            elif cookie.name == "__Secure-1PSIDTS" and cookie.value:
+            elif cookie.domain == ".google.com" and cookie.name == "__Secure-1PSIDTS":
                 psidts = cookie.value
         if psid:
             logger.info("Using Gemini cookies from Chrome browser")
-            return psid, psidts
+            return psid, psidts, jar
         logger.warning("browser-cookie3: no __Secure-1PSID cookie found in Chrome")
     except ImportError:
         logger.warning("browser-cookie3 not installed — cannot read cookies from Chrome")
@@ -138,36 +156,147 @@ def _resolve_cookies() -> tuple[str, str]:
     )
 
 
+def _clear_cookie_cache() -> None:
+    """Remove cached session cookies so the next init uses fresh browser values."""
+    cache_dir = Path(
+        os.environ.get("GEMINI_COOKIE_PATH")
+        or Path(tempfile.gettempdir()) / "gemini_webapi"
+    ).expanduser()
+    for path in cache_dir.glob(".cached_cookies_*.json"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _new_client(
+    psid: str,
+    psidts: str,
+    jar: Optional["Cookies"],
+    account_index: int,
+):
+    from gemini_webapi import GeminiClient
+
+    client = GeminiClient(
+        secure_1psid=psid,
+        secure_1psidts=psidts or None,
+        account_index=account_index,
+    )
+    if jar is not None:
+        client.cookies = jar
+    return client
+
+
+async def _init_client(
+    psid: str,
+    psidts: str,
+    jar: Optional["Cookies"],
+    account_index: int,
+    *,
+    timeout: float = 300,
+    watchdog_timeout: float = 45,
+    auto_refresh: bool = True,
+):
+    """Initialise the client, retrying once without a stale cookie cache."""
+    from gemini_webapi import APIError, AuthError
+    from gemini_webapi.constants import AccountStatus
+
+    for attempt in (1, 2):
+        client = _new_client(psid, psidts, jar, account_index)
+        try:
+            await client.init(
+                timeout=timeout,
+                watchdog_timeout=watchdog_timeout,
+                auto_close=False,
+                auto_refresh=auto_refresh,
+            )
+            if client.account_status == AccountStatus.UNAUTHENTICATED:
+                raise AuthError("Gemini session is not authenticated")
+            return client
+        except (APIError, AuthError) as exc:
+            try:
+                await client.close()
+            except Exception:
+                pass
+            if attempt == 1 and jar is not None:
+                logger.warning(
+                    "Gemini auth failed (%s); clearing the cookie cache and retrying",
+                    type(exc).__name__,
+                )
+                _clear_cookie_cache()
+                continue
+            raise
+
+    raise RuntimeError("Gemini client initialisation failed")
+
+
 # ---------------------------------------------------------------------------
-# Lifespan: initialise GeminiClient once, reuse across all tool calls
+# Lifespan: connect in the background so MCP startup never waits on Google
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
 async def app_lifespan(server):
-    from gemini_webapi import GeminiClient
+    state = {
+        "gemini_client": None,
+        "client_error": None,
+        "ready": asyncio.Event(),
+        "init_task": None,
+    }
 
-    psid, psidts = _resolve_cookies()
+    async def connect():
+        try:
+            psid, psidts, jar = _resolve_cookies()
+            account_index = int(os.environ.get("GEMINI_ACCOUNT_INDEX", "0"))
+            if account_index:
+                logger.info("Using Google account index: %d", account_index)
+            client = await _init_client(psid, psidts, jar, account_index)
+            _patch_client(client)
+            state["gemini_client"] = client
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            state["client_error"] = exc
+            logger.error(
+                "Gemini client initialisation failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            state["ready"].set()
 
-    account_index = int(os.environ.get("GEMINI_ACCOUNT_INDEX", "0"))
-    client = GeminiClient(secure_1psid=psid, secure_1psidts=psidts or None, account_index=account_index)
-    if account_index:
-        logger.info("Using Google account index: %d", account_index)
-    await client.init(timeout=300, watchdog_timeout=45, auto_close=False, auto_refresh=True)
-    _patch_client(client)
+    state["init_task"] = asyncio.create_task(connect())
+    yield state
 
-    yield {"gemini_client": client}
+    task = state["init_task"]
+    if task and not task.done():
+        task.cancel()
+    if task:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    client = state["gemini_client"]
+    if client is not None:
+        await client.close()
 
-    await client.close()
 
-
-mcp = FastMCP("gemini-webapi-image-mcp", lifespan=app_lifespan)
+mcp = MCPServer("gemini-webapi-image-mcp", lifespan=app_lifespan)
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _get_client(ctx: Context):
-    return ctx.request_context.lifespan_context["gemini_client"]
+async def _get_client(ctx: Context):
+    state = ctx.request_context.lifespan_context
+    await state["ready"].wait()
+    if state["client_error"] is not None:
+        raise RuntimeError(
+            f"Gemini client failed to start: {state['client_error']}"
+        ) from state["client_error"]
+    client = state["gemini_client"]
+    if client is None:
+        raise RuntimeError("Gemini client is not available")
+    return client
 
 
 _image_mode = False
@@ -402,7 +531,7 @@ async def _generate(
         saved = []
 
         for i, image in enumerate(generated):
-            save_kwargs = {"verbose": False}
+            save_kwargs: dict[str, Any] = {"verbose": False}
             # full_size (native RPC upscale) exists on GeneratedImage only;
             # other image types save at preview resolution.
             if type(image).__name__ == "GeneratedImage":
@@ -413,7 +542,10 @@ async def _generate(
                 filepath = await asyncio.wait_for(
                     image.save(
                         path=str(save_dir),
-                        filename=f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{i}.png",
+                        # No suffix: the library adds a timestamp and the real
+                        # extension from Content-Type. Gemini returns JPEG even
+                        # for image requests, so a hardcoded .png would be wrong.
+                        filename=f"gemini_{i}",
                         **save_kwargs,
                     ),
                     timeout=DOWNLOAD_TIMEOUT,
@@ -450,13 +582,13 @@ async def _generate(
 
 @mcp.tool(
     name="generate_image",
-    annotations={
-        "title": "Generate Image",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    },
+    annotations=ToolAnnotations(
+        title="Generate Image",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
 )
 async def generate_image(
     prompt: str,
@@ -488,7 +620,7 @@ async def generate_image(
     global _temporary_mode
     _temporary_mode = temporary
     try:
-        client = _get_client(ctx)
+        client = await _get_client(ctx)
         return await _generate(
             client,
             _with_aspect(prompt, aspect_ratio),
@@ -502,13 +634,13 @@ async def generate_image(
 
 @mcp.tool(
     name="edit_image",
-    annotations={
-        "title": "Edit Image",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    },
+    annotations=ToolAnnotations(
+        title="Edit Image",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
 )
 async def edit_image(
     paths: list[str],
@@ -538,7 +670,7 @@ async def edit_image(
     try:
         if not paths:
             return "Error: edit_image needs at least one image path."
-        client = _get_client(ctx)
+        client = await _get_client(ctx)
         return await _generate(
             client,
             _with_aspect(prompt, aspect_ratio),
@@ -552,13 +684,13 @@ async def edit_image(
 
 @mcp.tool(
     name="status",
-    annotations={
-        "title": "Cookie Status",
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
+    annotations=ToolAnnotations(
+        title="Cookie Status",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
 )
 async def status(ctx: Context) -> str:
     """Check whether the Gemini cookies are valid.
@@ -571,19 +703,26 @@ async def status(ctx: Context) -> str:
     Returns:
         JSON with ok flag, auth source, and config summary.
     """
-    from gemini_webapi import GeminiClient, AuthError
+    from gemini_webapi import AuthError
 
     try:
-        psid, psidts = _resolve_cookies()
+        psid, psidts, jar = _resolve_cookies()
     except RuntimeError as e:
         return json.dumps({"ok": False, "reason": "missing", "detail": str(e)})
 
     source = "env" if os.environ.get("GEMINI_PSID") else "chrome"
     probe = None
     try:
-        probe = GeminiClient(secure_1psid=psid, secure_1psidts=psidts or None)
-        await asyncio.wait_for(
-            probe.init(timeout=60, watchdog_timeout=15, auto_close=False, auto_refresh=False),
+        probe = await asyncio.wait_for(
+            _init_client(
+                psid,
+                psidts,
+                jar,
+                int(os.environ.get("GEMINI_ACCOUNT_INDEX", "0")),
+                timeout=60,
+                watchdog_timeout=15,
+                auto_refresh=False,
+            ),
             timeout=90,
         )
         return json.dumps({
@@ -614,13 +753,13 @@ async def status(ctx: Context) -> str:
 
 @mcp.tool(
     name="reset",
-    annotations={
-        "title": "Reset Client",
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    },
+    annotations=ToolAnnotations(
+        title="Reset Client",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
 )
 async def reset(ctx: Context) -> str:
     """Re-initialise the client (refresh cookies, clear state).
@@ -631,22 +770,24 @@ async def reset(ctx: Context) -> str:
     Returns:
         Confirmation message or error.
     """
+    state = ctx.request_context.lifespan_context
+
     try:
-        from gemini_webapi import GeminiClient
-
-        old = _get_client(ctx)
+        old = await _get_client(ctx)
         await old.close()
+    except Exception:
+        pass
 
-        psid, psidts = _resolve_cookies()
-
+    state["gemini_client"] = None
+    try:
+        psid, psidts, jar = _resolve_cookies()
         account_index = int(os.environ.get("GEMINI_ACCOUNT_INDEX", "0"))
-        new_client = GeminiClient(
-            secure_1psid=psid, secure_1psidts=psidts or None, account_index=account_index
-        )
-        await new_client.init(timeout=300, watchdog_timeout=45, auto_close=False, auto_refresh=True)
+        new_client = await _init_client(psid, psidts, jar, account_index)
         _patch_client(new_client)
 
-        ctx.request_context.lifespan_context["gemini_client"] = new_client
+        state["gemini_client"] = new_client
+        state["client_error"] = None
         return "Client re-initialised with fresh cookies."
     except Exception as e:
+        state["client_error"] = e
         return _handle_error(e)

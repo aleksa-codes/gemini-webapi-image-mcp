@@ -44,7 +44,9 @@ In an MCP client, use `uv --directory /absolute/path/to/gemini-webapi-image-mcp 
 
 ## Manual cookies
 
-**Skip this section if automatic Chrome authentication works.**
+**Skip this section if automatic Chrome authentication works.** Manual cookies
+are a legacy fallback. Gemini now expects the full browser cookie jar, so the
+two-cookie override can be rejected with HTTP 400.
 
 1. Sign in at `gemini.google.com` in Chrome.
 2. Open DevTools, then **Application > Cookies > https://gemini.google.com**.
@@ -107,8 +109,10 @@ Leave these unset unless diagnosing a problem.
 
 ## Troubleshooting
 
+- **`Batch execution failed with status code 400`:** Google rejected a pruned cookie jar or the Chrome session is stale. Sign in at [gemini.google.com](https://gemini.google.com) in Chrome, then restart the MCP server or call `reset`. Do not copy only PSID/PSIDTS; automatic Chrome auth forwards the full jar.
 - **Authentication fails:** call `status`. With automatic authentication, sign in again in Chrome and call `reset`. With manual authentication, replace the supplied cookie values and reconnect the server.
-- **"Are you signed in?" or error 1096:** update older server versions. Chrome cookie selection now accepts only `.google.com`, excluding country domains such as `.google.com.bd`. This fix does not change manual cookies or resolve every account-side failure.
+- **"Are you signed in?" or error 1096:** update older server versions. Chrome cookie selection now accepts only exact Google domains, excluding country domains such as `.google.com.bd`. This fix does not resolve every account-side failure.
+- **MCP server appears as failed on startup:** the server starts immediately and authenticates in the background, so startup no longer waits on Google. If the first tool call reports an auth error, follow the `status`/`reset` steps above.
 - **Generation is throttled or blocked:** wait before retrying. Fresh cookies do not necessarily fix account or regional restrictions.
 
 ## For agents
