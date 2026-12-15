@@ -66,21 +66,21 @@ Manual values take priority over Chrome. To return to automatic authentication, 
 
 ## Tools
 
-| Tool             | Use                                                                           |
-| ---------------- | ----------------------------------------------------------------------------- |
-| `generate_image` | Create an image, or refine a previous generation using its `conversation_id`. |
-| `edit_image`     | Edit local images supplied through `paths`. At least one path is required.    |
-| `delete_chat`    | Delete a saved Gemini chat by `cid` (`conversation_id[0]`).                    |
-| `status`         | Check authentication without disturbing the shared session.                   |
-| `reset`          | Re-initialise the client and re-read cookies.                                 |
+| Tool             | Use                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------- |
+| `generate_image` | Create a fresh standalone image from a prompt.                                         |
+| `edit_image`     | Edit local images supplied through `paths`. Only for explicit edit requests.           |
+| `delete_chat`    | Fallback cleanup after `delete_failed`, or for chats kept with `keep_chat=True`.       |
+| `status`         | Check authentication without disturbing the shared session.                           |
+| `reset`          | Re-initialise the client and re-read cookies.                                         |
 
-Both image tools accept `aspect_ratio`, `output_dir`, and `temporary` and return JSON with saved image paths and a `conversation_id`.
+Both image tools accept `aspect_ratio`, `output_dir`, `temporary`, and `keep_chat`. Each call is standalone and returns JSON with saved image paths plus a `history` field. There is no conversation continuation.
 
-- **Refinements:** pass the returned `conversation_id` and an editing prompt to `generate_image`. Prefer this over re-uploading the saved image. Use `edit_image` for external images or when the original conversation is unavailable.
+- **Revisions:** rewrite the full prompt to include the user's feedback and call `generate_image` again. Do not continue a previous chat. Use `edit_image` only when the user explicitly asks to edit an existing image or names the edit tool; editing degrades quality and is not for iterative refinement.
 - **Output:** images save to `~/Pictures/gemini/`. Downloads request full-size images by default; use `output_dir` to save elsewhere.
 - **Temporary mode (default):** `temporary=True` keeps the chat out of Gemini history, but Gemini returns opaque, lower-quality JPEGs and ignores transparent-background requests.
-- **Full quality and transparency:** pass `temporary=False` for transparent backgrounds, cutouts, or final masters. Transparent images save as RGBA PNG, opaque images as quality-100 JPEG, and the chat is saved to Gemini history.
-- **Cleanup:** after the final image, call `delete_chat` with `cid` set to `conversation_id[0]` unless you want to keep the chat. Temporary chats have no history entry to delete.
+- **Full quality and transparency:** pass `temporary=False` for transparent backgrounds, cutouts, or final masters. Transparent images save as RGBA PNG, opaque images as quality-100 JPEG.
+- **History cleanup:** non-temporary chats are deleted automatically after images are saved. `history` is `not_saved`, `deleted`, or `kept`. With `keep_chat=True`, the chat stays in Gemini history and the result includes `chat_id`. If cleanup fails, `history` is `delete_failed` with `chat_id` and `delete_error`; call `delete_chat` with that `chat_id`.
 
 ## Optional settings
 

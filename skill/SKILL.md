@@ -5,54 +5,36 @@ description: Use when the user asks to generate or edit an image, iterate on a g
 
 # Gemini Image MCP
 
-Use the `gemini-image` MCP server. If the tools are not available, report that
-instead of trying to access browser cookies directly.
+Use the `gemini-image` MCP server. If it is unavailable, report that; do not access browser cookies directly.
 
-1. For a new image, call `gemini-image:generate_image` with a `prompt`. To
-   edit an existing image, call `gemini-image:edit_image` with the prompt
-   and at least one source in `paths`. Use the bundled
-   [prompting reference](references/image-prompting.md) for complex briefs.
-2. Pass `aspect_ratio` separately when specified. Set `output_dir` when
-   saving project assets to a specific directory.
-3. Choose the mode:
-   - Keep `temporary` at its default (`true`) for quick opaque drafts. Gemini's
-     temporary path keeps the chat out of history, but returns opaque,
-     lower-quality JPEGs and ignores transparent-background requests.
-   - Pass `temporary: false` for transparent backgrounds, cutouts, or final
-     image masters. Transparent outputs save as RGBA PNG, opaque outputs as
-     quality-100 JPEG, and the chat is saved to Gemini history.
-4. For transparent images, ask for a transparent background in the prompt and
-   verify the saved file is a `.png` with a real alpha channel before reporting
-   success. A `.jpg` result means transparency was not produced; check the
-   prompt and mode before retrying.
-5. Reuse a returned `conversation_id` for follow-up refinements. When a
-   `temporary: false` result is final and you no longer need the conversation,
-   call `gemini-image:delete_chat` with `cid` set to `conversation_id[0]`
-   unless the user asked to keep the chat in Gemini history.
-6. Report the resulting image path.
+This file covers tools, modes, workflow, and cleanup. [image-prompting.md](references/image-prompting.md) covers prompt structure, ratios, style terms, revision prompts, and edit examples.
 
-In OpenCode Code Mode, call the tools through `execute`:
+1. Call `gemini-image:generate_image` with a complete `prompt`, optional `aspect_ratio`, and `output_dir` for project assets. Each call is standalone.
+2. Choose the mode:
+   - Default `temporary: true` for quick opaque drafts: returns opaque, lower-quality JPEGs and ignores transparent-background requests; chat not saved.
+   - `temporary: false` for transparent backgrounds, cutouts, and final masters: RGBA PNG for transparent output, quality-100 JPEG otherwise. The chat is deleted automatically after saving unless `keep_chat: true`.
+3. For transparent output, verify the saved file is a `.png` with real alpha before using it. A `.jpg` means transparency failed; fix the mode or prompt and retry once.
+4. Generate once and move on. Do not grade, critique, compare, refine, or re-roll for polish. After confirming the file was saved in the required format, report its path or use the image and continue. Leave quality decisions to the user.
+5. For revisions, call `generate_image` again as a fresh generation with a rewritten prompt. Never reuse a chat or iterate without new user feedback.
+6. Use `edit_image` only when the user explicitly asks to edit an existing image or names the edit tool. Never use it for feedback revisions, "try again", or style tweaks; editing degrades quality.
+7. Results include `history`: `not_saved`, `deleted`, or `kept`. `keep_chat: true` returns `chat_id` and keeps the chat in Gemini history. If `history` is `delete_failed`, call `gemini-image:delete_chat` with `chat_id` as a fallback.
+
+In OpenCode Code Mode, call tools through `execute`:
 
 ```js
-// Quick opaque draft, not saved to Gemini history.
+// Opaque draft, no history.
 await tools["gemini-image"]["generate_image"]({
   prompt: "A studio photo of a red ceramic mug on a warm gray background.",
   aspect_ratio: "4:3",
 });
 
-// Transparent asset: keep the chat while refining, then delete it when final.
-const result = await tools["gemini-image"]["generate_image"]({
+// Transparent/final asset, full quality with automatic chat cleanup.
+await tools["gemini-image"]["generate_image"]({
   prompt: "A matte teal ceramic mug, isolated on a transparent background.",
   aspect_ratio: "1:1",
   temporary: false,
   output_dir: "/absolute/path/to/assets",
 });
-const data = JSON.parse(result.result);
-// Check that data.images[0].path ends in .png and has a real alpha channel.
-await tools["gemini-image"]["delete_chat"]({ cid: data.conversation_id[0] });
 ```
 
-On authentication errors, call `gemini-image:status`. If it reports that
-the session needs refreshing, relay its instructions and call
-`gemini-image:reset` after the user refreshes it. Do not ask for passwords
-or cookie values.
+On authentication errors, call `gemini-image:status`; if the session needs refreshing, relay its instructions and call `gemini-image:reset` after the user refreshes it. Do not ask for passwords or cookie values.

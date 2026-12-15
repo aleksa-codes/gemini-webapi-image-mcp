@@ -21,7 +21,11 @@ and the upstream HanaokaYuzu Gemini-API 2.x integration, not the xob0t fork.
   on unpatched requests, so isolate account issues before changing the patch.
 - Gemini's temporary path returns opaque, lower-quality JPEGs and ignores
   transparent-background requests. Transparent PNG output requires
-  `temporary=False`; after non-temporary generation, `delete_chat` removes the
-  saved conversation once refinements are finished. Keep the temporary flag set
-  inside `_image_lock` alongside `_image_mode` so concurrent mixed-mode calls
-  cannot cross-contaminate.
+  `temporary=False`. Non-temporary chats are deleted automatically after images
+  are saved unless `keep_chat=True`; `delete_chat` is a fallback for
+  `delete_failed` or kept chats. Keep the temporary flag set inside
+  `_image_lock` alongside `_image_mode` so concurrent mixed-mode calls cannot
+  cross-contaminate.
+- Every image call is standalone: do not restore `conversation_id` inputs or
+  `start_chat`. Revisions rewrite the prompt and call `generate_image` again;
+  `edit_image` is only for explicit edit requests, not iterative refinement.

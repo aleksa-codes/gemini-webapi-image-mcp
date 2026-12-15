@@ -474,15 +474,47 @@ def _with_aspect(prompt: str, aspect_ratio: Optional[str]) -> str:
     return f"{prompt.rstrip()} ({hint})."
 
 
+async def _cleanup_chat(
+    client,
+    cid: Optional[str],
+    temporary: bool,
+    keep_chat: bool,
+) -> dict[str, Any]:
+    """Return history status for a completed generation and delete when needed."""
+    if temporary:
+        return {"history": "not_saved"}
+    if keep_chat:
+        result: dict[str, Any] = {"history": "kept"}
+        if cid:
+            result["chat_id"] = cid
+        return result
+    if not cid:
+        return {
+            "history": "delete_failed",
+            "delete_error": "No chat id was returned by Gemini.",
+        }
+    try:
+        async with _image_lock:
+            await client.delete_chat(cid)
+        return {"history": "deleted"}
+    except Exception as e:
+        logger.warning("Chat cleanup failed for %s: %s", cid, type(e).__name__)
+        return {
+            "history": "delete_failed",
+            "chat_id": cid,
+            "delete_error": _handle_error(e),
+        }
+
+
 async def _generate(
     client,
     prompt: str,
     files: Optional[list[str]],
-    conversation_id: Optional[list[str]],
     output_dir: Optional[str],
     temporary: bool,
+    keep_chat: bool,
 ) -> str:
-    """Shared generate/edit core. Returns JSON with saved paths + conversation_id."""
+    """Run one standalone generation, save outputs, and clean up its chat."""
     import time
     t0 = time.monotonic()
     try:
@@ -498,20 +530,15 @@ async def _generate(
                     return f"Error: File not found — {p}"
                 resolved_files.append(str(p))
 
-        chat = None
         async with _image_lock:
             t = _stage("acquired image lock", t0)
             global _image_mode, _temporary_mode
             _image_mode = True
             _temporary_mode = temporary
             try:
-                if conversation_id:
-                    chat = client.start_chat(metadata=conversation_id)
-                    gen_coro = chat.send_message(prompt, files=resolved_files or None)
-                else:
-                    gen_coro = client.generate_content(
-                        prompt, files=resolved_files or None
-                    )
+                gen_coro = client.generate_content(
+                    prompt, files=resolved_files or None
+                )
                 # Hard cap: never let the library's stall-retry loop run for
                 # minutes when Gemini throttles the account. Fail fast instead.
                 response = await asyncio.wait_for(gen_coro, timeout=GEN_TIMEOUT)
@@ -525,11 +552,10 @@ async def _generate(
                 _temporary_mode = False
             _stage("generate_content returned", t)
 
-            conv_id = list(conversation_id[:3]) if conversation_id else None
-            if chat:
-                conv_id = [chat.cid or "", chat.rid or "", chat.rcid or ""]
-            elif getattr(response, "metadata", None):
-                conv_id = list(response.metadata[:3])
+            metadata = getattr(response, "metadata", None)
+            conv_id = list(metadata[:3]) if metadata else None
+
+        cid = conv_id[0] if conv_id and conv_id[0] else None
 
         from gemini_webapi.types import GeneratedImage
 
@@ -538,6 +564,7 @@ async def _generate(
         # "generated" would be misleading, so filter strictly.
         generated = [im for im in response.images if isinstance(im, GeneratedImage)]
         if not generated:
+            await _cleanup_chat(client, cid, temporary, keep_chat)
             return response.text or "No images were generated. Try rephrasing your prompt."
 
         save_dir.mkdir(parents=True, exist_ok=True)
@@ -570,7 +597,7 @@ async def _generate(
             except Exception as save_err:
                 logger.warning("Image save failed for %d: %s", i, save_err)
                 continue
-            t = _stage(f"download+save image {i}", t)
+            t = _stage(f"download+save image {i}", t0)
 
             if not filepath:
                 continue
@@ -578,11 +605,12 @@ async def _generate(
             title = getattr(image, "title", None) or f"image_{i}"
             saved.append({"title": title, "path": filepath, "dir": str(save_dir)})
 
+        cleanup = await _cleanup_chat(client, cid, temporary, keep_chat)
         result = {
             "text": response.text or "",
             "images_saved_to": str(save_dir),
             "images": saved,
-            "conversation_id": conv_id,
+            **cleanup,
         }
         return json.dumps(result, ensure_ascii=False, indent=2)
 
@@ -608,15 +636,18 @@ async def generate_image(
     prompt: str,
     ctx: Context,
     aspect_ratio: Optional[str] = None,
-    conversation_id: Optional[list[str]] = None,
     temporary: bool = True,
     output_dir: Optional[str] = None,
+    keep_chat: bool = False,
 ) -> str:
-    """Generate an image from a text description with Nano Banana.
+    """Generate a fresh standalone image from a text description with Nano Banana.
 
-    Pass conversation_id from a previous call to keep refining in the same
-    thread (e.g. "make it more dramatic"). You can also use a cid from the
-    Gemini web URL (gemini.google.com/app/{cid}).
+    Each call starts a new generation and does not continue an earlier chat.
+    For revisions, rewrite the full prompt with the requested changes and call
+    generate_image again. Use the saved result without extra candidate
+    generation or subjective refinement; the user decides on further changes.
+    Use edit_image only when the user explicitly asks to edit an existing image
+    or names the edit tool.
 
     Images save to ~/Pictures/gemini/ by default (GEMINI_OUTPUT_DIR env var
     or output_dir param override).
@@ -624,27 +655,29 @@ async def generate_image(
     Args:
         prompt: Natural-language scene description (see skill prompting guide).
         aspect_ratio: 1:1 (default), 16:9, 9:16, 4:3, or 3:2.
-        conversation_id: Optional [cid, rid, rcid] from a previous response.
         temporary: Default True: generate without saving to Gemini history.
             Temporary mode returns opaque, lower-quality JPEGs and ignores
             transparent-background requests. Set False for transparent
             backgrounds, cutouts, or final masters: transparent images save
-            as RGBA PNG, opaque images as quality-100 JPEG, and the chat is
-            saved to Gemini history. Delete it with delete_chat when finished
-            if history is not needed.
+            as RGBA PNG, opaque images as quality-100 JPEG. Non-temporary
+            chats are deleted automatically after images are saved unless
+            keep_chat is True.
         output_dir: Directory for saved images. Supports ~ and relative paths.
+        keep_chat: Default False. Only applies when temporary is False. Keep
+            the non-temporary chat in Gemini history instead of deleting it.
 
     Returns:
-        JSON with saved image paths and conversation_id for continuation.
+        JSON with saved image paths and a history field. chat_id is included
+        only when history is "kept" or "delete_failed".
     """
     client = await _get_client(ctx)
     return await _generate(
         client,
         _with_aspect(prompt, aspect_ratio),
         files=None,
-        conversation_id=conversation_id,
         output_dir=output_dir,
         temporary=temporary,
+        keep_chat=keep_chat,
     )
 
 
@@ -659,15 +692,16 @@ async def generate_image(
     ),
 )
 async def delete_chat(cid: str, ctx: Context) -> str:
-    """Delete a saved Gemini chat created by generate_image or edit_image.
+    """Delete a saved Gemini chat.
 
-    Pass the first element of the conversation_id returned by a call made with
-    temporary=False. Temporary calls are not saved to Gemini history and need
-    no cleanup. Delete the chat once the final image is saved and no more
-    refinements are needed, unless the user asked to keep it.
+    generate_image and edit_image delete non-temporary chats automatically
+    after saving images. Use this only as a fallback when a result reports
+    history="delete_failed" (pass its chat_id), or to remove a chat saved with
+    keep_chat=True.
 
     Args:
-        cid: Chat id beginning with "c_", taken from conversation_id[0].
+        cid: Chat id beginning with "c_", normally the chat_id returned by a
+            previous image call.
 
     Returns:
         JSON confirming deletion or describing an error.
@@ -677,7 +711,7 @@ async def delete_chat(cid: str, ctx: Context) -> str:
         return json.dumps(
             {
                 "deleted": False,
-                "error": "Invalid cid. Pass conversation_id[0], which starts with c_.",
+                "error": "Invalid cid. Pass the chat_id returned by an image call.",
             },
             ensure_ascii=False,
         )
@@ -705,29 +739,36 @@ async def edit_image(
     prompt: str,
     ctx: Context,
     aspect_ratio: Optional[str] = None,
-    conversation_id: Optional[list[str]] = None,
     temporary: bool = True,
     output_dir: Optional[str] = None,
+    keep_chat: bool = False,
 ) -> str:
-    """Edit/transform existing image(s) with Nano Banana.
+    """Edit existing image file(s) with Nano Banana.
+
+    Use only when the user explicitly asks to edit an existing image or names
+    the edit tool. Do not use for feedback-based revisions or "try again"
+    requests: rewrite the prompt and call generate_image instead, because
+    editing degrades image quality.
 
     Args:
         paths: Local image file paths (at least one). Multiple allowed.
         prompt: Editing instruction (e.g. 'change the sky to sunset, keep
                 everything else exactly the same').
         aspect_ratio: 1:1 (default), 16:9, 9:16, 4:3, or 3:2.
-        conversation_id: Optional [cid, rid, rcid] from a previous response.
         temporary: Default True: edit without saving to Gemini history.
             Temporary mode returns opaque, lower-quality JPEGs and ignores
             transparent-background requests. Set False for transparent
             backgrounds, cutouts, or final masters: transparent images save
-            as RGBA PNG, opaque images as quality-100 JPEG, and the chat is
-            saved to Gemini history. Delete it with delete_chat when finished
-            if history is not needed.
+            as RGBA PNG, opaque images as quality-100 JPEG. Non-temporary
+            chats are deleted automatically after images are saved unless
+            keep_chat is True.
         output_dir: Directory for saved images. Supports ~ and relative paths.
+        keep_chat: Default False. Only applies when temporary is False. Keep
+            the non-temporary chat in Gemini history instead of deleting it.
 
     Returns:
-        JSON with saved image paths and conversation_id for continuation.
+        JSON with saved image paths and a history field. chat_id is included
+        only when history is "kept" or "delete_failed".
     """
     if not paths:
         return "Error: edit_image needs at least one image path."
@@ -736,9 +777,9 @@ async def edit_image(
         client,
         _with_aspect(prompt, aspect_ratio),
         files=paths,
-        conversation_id=conversation_id,
         output_dir=output_dir,
         temporary=temporary,
+        keep_chat=keep_chat,
     )
 
 
