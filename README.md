@@ -70,6 +70,7 @@ Manual values take priority over Chrome. To return to automatic authentication, 
 | ---------------- | ----------------------------------------------------------------------------- |
 | `generate_image` | Create an image, or refine a previous generation using its `conversation_id`. |
 | `edit_image`     | Edit local images supplied through `paths`. At least one path is required.    |
+| `delete_chat`    | Delete a saved Gemini chat by `cid` (`conversation_id[0]`).                    |
 | `status`         | Check authentication without disturbing the shared session.                   |
 | `reset`          | Re-initialise the client and re-read cookies.                                 |
 
@@ -77,7 +78,9 @@ Both image tools accept `aspect_ratio`, `output_dir`, and `temporary` and return
 
 - **Refinements:** pass the returned `conversation_id` and an editing prompt to `generate_image`. Prefer this over re-uploading the saved image. Use `edit_image` for external images or when the original conversation is unavailable.
 - **Output:** images save to `~/Pictures/gemini/`. Downloads request full-size images by default; use `output_dir` to save elsewhere.
-- **History:** `temporary=True` by default. Use `temporary=False` only when you want the conversation saved to Gemini history.
+- **Temporary mode (default):** `temporary=True` keeps the chat out of Gemini history, but Gemini returns opaque, lower-quality JPEGs and ignores transparent-background requests.
+- **Full quality and transparency:** pass `temporary=False` for transparent backgrounds, cutouts, or final masters. Transparent images save as RGBA PNG, opaque images as quality-100 JPEG, and the chat is saved to Gemini history.
+- **Cleanup:** after the final image, call `delete_chat` with `cid` set to `conversation_id[0]` unless you want to keep the chat. Temporary chats have no history entry to delete.
 
 ## Optional settings
 

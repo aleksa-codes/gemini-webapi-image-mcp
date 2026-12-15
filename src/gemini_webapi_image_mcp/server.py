@@ -5,7 +5,7 @@ Unofficial web client (NOT the official Gemini API): authenticates with
 __Secure-1PSID / __Secure-1PSIDTS cookies, same as a logged-in browser.
 No API keys. Free, but cookies expire and must be refreshed periodically.
 
-Image-only: generate, edit, reset, status. No chat.
+Image-only: generate, edit, delete chats, reset, status. No chat reads.
 
 Built on HanaokaYuzu/gemini-webapi (2.x). The request layer is patched
 with browser-captured parameters that route to the fast image path;
@@ -299,6 +299,16 @@ async def _get_client(ctx: Context):
     return client
 
 
+def _normalize_cid(cid: str) -> Optional[str]:
+    """Return a clean Gemini chat id, or None when it cannot be valid."""
+    cleaned = cid.strip()
+    if not cleaned.startswith("c_") or len(cleaned) <= 2:
+        return None
+    if not all(ch.isalnum() or ch in "_-" for ch in cleaned):
+        return None
+    return cleaned
+
+
 _image_mode = False
 _temporary_mode = False
 _image_lock = asyncio.Lock()
@@ -470,6 +480,7 @@ async def _generate(
     files: Optional[list[str]],
     conversation_id: Optional[list[str]],
     output_dir: Optional[str],
+    temporary: bool,
 ) -> str:
     """Shared generate/edit core. Returns JSON with saved paths + conversation_id."""
     import time
@@ -490,8 +501,9 @@ async def _generate(
         chat = None
         async with _image_lock:
             t = _stage("acquired image lock", t0)
-            global _image_mode
+            global _image_mode, _temporary_mode
             _image_mode = True
+            _temporary_mode = temporary
             try:
                 if conversation_id:
                     chat = client.start_chat(metadata=conversation_id)
@@ -510,6 +522,7 @@ async def _generate(
                 )
             finally:
                 _image_mode = False
+                _temporary_mode = False
             _stage("generate_content returned", t)
 
             conv_id = list(conversation_id[:3]) if conversation_id else None
@@ -543,8 +556,9 @@ async def _generate(
                     image.save(
                         path=str(save_dir),
                         # No suffix: the library adds a timestamp and the real
-                        # extension from Content-Type. Gemini returns JPEG even
-                        # for image requests, so a hardcoded .png would be wrong.
+                        # extension from Content-Type. Temporary requests return
+                        # opaque JPEGs; non-temporary requests return PNG for
+                        # transparent images and JPEG otherwise.
                         filename=f"gemini_{i}",
                         **save_kwargs,
                     ),
@@ -611,25 +625,69 @@ async def generate_image(
         prompt: Natural-language scene description (see skill prompting guide).
         aspect_ratio: 1:1 (default), 16:9, 9:16, 4:3, or 3:2.
         conversation_id: Optional [cid, rid, rcid] from a previous response.
-        temporary: Default True — not saved to Gemini history. Set False to persist.
+        temporary: Default True: generate without saving to Gemini history.
+            Temporary mode returns opaque, lower-quality JPEGs and ignores
+            transparent-background requests. Set False for transparent
+            backgrounds, cutouts, or final masters: transparent images save
+            as RGBA PNG, opaque images as quality-100 JPEG, and the chat is
+            saved to Gemini history. Delete it with delete_chat when finished
+            if history is not needed.
         output_dir: Directory for saved images. Supports ~ and relative paths.
 
     Returns:
         JSON with saved image paths and conversation_id for continuation.
     """
-    global _temporary_mode
-    _temporary_mode = temporary
+    client = await _get_client(ctx)
+    return await _generate(
+        client,
+        _with_aspect(prompt, aspect_ratio),
+        files=None,
+        conversation_id=conversation_id,
+        output_dir=output_dir,
+        temporary=temporary,
+    )
+
+
+@mcp.tool(
+    name="delete_chat",
+    annotations=ToolAnnotations(
+        title="Delete Chat",
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=True,
+        open_world_hint=True,
+    ),
+)
+async def delete_chat(cid: str, ctx: Context) -> str:
+    """Delete a saved Gemini chat created by generate_image or edit_image.
+
+    Pass the first element of the conversation_id returned by a call made with
+    temporary=False. Temporary calls are not saved to Gemini history and need
+    no cleanup. Delete the chat once the final image is saved and no more
+    refinements are needed, unless the user asked to keep it.
+
+    Args:
+        cid: Chat id beginning with "c_", taken from conversation_id[0].
+
+    Returns:
+        JSON confirming deletion or describing an error.
+    """
+    normalized = _normalize_cid(cid)
+    if normalized is None:
+        return json.dumps(
+            {
+                "deleted": False,
+                "error": "Invalid cid. Pass conversation_id[0], which starts with c_.",
+            },
+            ensure_ascii=False,
+        )
     try:
         client = await _get_client(ctx)
-        return await _generate(
-            client,
-            _with_aspect(prompt, aspect_ratio),
-            files=None,
-            conversation_id=conversation_id,
-            output_dir=output_dir,
-        )
-    finally:
-        _temporary_mode = False
+        async with _image_lock:
+            await client.delete_chat(normalized)
+        return json.dumps({"deleted": True, "cid": normalized}, ensure_ascii=False)
+    except Exception as e:
+        return _handle_error(e)
 
 
 @mcp.tool(
@@ -659,27 +717,29 @@ async def edit_image(
                 everything else exactly the same').
         aspect_ratio: 1:1 (default), 16:9, 9:16, 4:3, or 3:2.
         conversation_id: Optional [cid, rid, rcid] from a previous response.
-        temporary: Default True — not saved to Gemini history. Set False to persist.
+        temporary: Default True: edit without saving to Gemini history.
+            Temporary mode returns opaque, lower-quality JPEGs and ignores
+            transparent-background requests. Set False for transparent
+            backgrounds, cutouts, or final masters: transparent images save
+            as RGBA PNG, opaque images as quality-100 JPEG, and the chat is
+            saved to Gemini history. Delete it with delete_chat when finished
+            if history is not needed.
         output_dir: Directory for saved images. Supports ~ and relative paths.
 
     Returns:
         JSON with saved image paths and conversation_id for continuation.
     """
-    global _temporary_mode
-    _temporary_mode = temporary
-    try:
-        if not paths:
-            return "Error: edit_image needs at least one image path."
-        client = await _get_client(ctx)
-        return await _generate(
-            client,
-            _with_aspect(prompt, aspect_ratio),
-            files=paths,
-            conversation_id=conversation_id,
-            output_dir=output_dir,
-        )
-    finally:
-        _temporary_mode = False
+    if not paths:
+        return "Error: edit_image needs at least one image path."
+    client = await _get_client(ctx)
+    return await _generate(
+        client,
+        _with_aspect(prompt, aspect_ratio),
+        files=paths,
+        conversation_id=conversation_id,
+        output_dir=output_dir,
+        temporary=temporary,
+    )
 
 
 @mcp.tool(

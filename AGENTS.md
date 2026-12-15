@@ -19,3 +19,9 @@ and the upstream HanaokaYuzu Gemini-API 2.x integration, not the xob0t fork.
 - Keep both image tools temporary by default. Tool registration or a successful
   auth probe does not verify image bytes were saved. Error 1096 can occur even
   on unpatched requests, so isolate account issues before changing the patch.
+- Gemini's temporary path returns opaque, lower-quality JPEGs and ignores
+  transparent-background requests. Transparent PNG output requires
+  `temporary=False`; after non-temporary generation, `delete_chat` removes the
+  saved conversation once refinements are finished. Keep the temporary flag set
+  inside `_image_lock` alongside `_image_mode` so concurrent mixed-mode calls
+  cannot cross-contaminate.
